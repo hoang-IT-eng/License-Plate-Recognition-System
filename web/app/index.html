@@ -82,6 +82,40 @@
             </div>
           </div>
           <div class="meta-row" id="meta" hidden></div>
+
+          <div class="samples-strip" aria-label="Sample gate frames">
+            <p class="samples-strip__label">Or pick a sample frame (no upload needed)</p>
+            <div class="samples-grid" id="sampleGrid">
+              <button type="button" class="sample-card" data-sample="../assets/sample-moto-29b1-55555.webp" data-name="sample-moto-29b1-55555.webp">
+                <img class="sample-card__thumb" src="../assets/sample-moto-29b1-55555.webp" alt="Motorbike plate 29-B1 555.55" loading="lazy" />
+                <span class="sample-card__meta">
+                  <span class="sample-card__plate">29B1-555.55</span>
+                  <span class="sample-card__kind">Moto · close-up</span>
+                </span>
+              </button>
+              <button type="button" class="sample-card" data-sample="../assets/sample-car-51g.jpg" data-name="sample-car-51g.jpg">
+                <img class="sample-card__thumb" src="../assets/sample-car-51g.jpg" alt="Car plate 51G-888.99" loading="lazy" />
+                <span class="sample-card__meta">
+                  <span class="sample-card__plate">51G-888.99</span>
+                  <span class="sample-card__kind">Car · 1-line</span>
+                </span>
+              </button>
+              <button type="button" class="sample-card" data-sample="../assets/sample-moto-29b1.jpg" data-name="sample-moto-29b1.jpg">
+                <img class="sample-card__thumb" src="../assets/sample-moto-29b1.jpg" alt="Motorbike plate 29B1-682.45" loading="lazy" />
+                <span class="sample-card__meta">
+                  <span class="sample-card__plate">29B1-682.45</span>
+                  <span class="sample-card__kind">Moto · 2-line</span>
+                </span>
+              </button>
+              <button type="button" class="sample-card" data-sample="../assets/sample-van-43c.jpg" data-name="sample-van-43c.jpg">
+                <img class="sample-card__thumb" src="../assets/sample-van-43c.jpg" alt="SUV plate 43C-246.80" loading="lazy" />
+                <span class="sample-card__meta">
+                  <span class="sample-card__plate">43C-246.80</span>
+                  <span class="sample-card__kind">SUV · night</span>
+                </span>
+              </button>
+            </div>
+          </div>
         </section>
 
         <section class="panel panel--readout" aria-labelledby="readoutTitle">
@@ -123,7 +157,9 @@
       var meta = document.getElementById("meta");
       var runBtn = document.getElementById("runOcr");
       var ocrJson = document.getElementById("ocrJson");
+      var sampleButtons = Array.prototype.slice.call(document.querySelectorAll("[data-sample]"));
       var ready = false;
+      var busy = false;
       var film = window.PlatesFilm || { state: function () {}, plate: function () {} };
       var sourceCanvas = null;
 
@@ -135,35 +171,46 @@
           .join("");
       }
 
+      function clearActiveSamples() {
+        sampleButtons.forEach(function (b) { b.classList.remove("is-active"); });
+      }
+
+      function applyLoadedImage(img, name, sizeBytes, autoRun) {
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        ctx.drawImage(img, 0, 0);
+        sourceCanvas = document.createElement("canvas");
+        sourceCanvas.width = canvas.width;
+        sourceCanvas.height = canvas.height;
+        sourceCanvas.getContext("2d").drawImage(img, 0, 0);
+        ready = true;
+        wrap.classList.add("show");
+        meta.hidden = false;
+        var sizeChip = sizeBytes ? '<span class="chip">' + Math.max(1, Math.round(sizeBytes / 1024)) + " KB</span>" : "";
+        meta.innerHTML =
+          '<span class="chip">' + name + "</span>" +
+          sizeChip +
+          '<span class="chip">Ready for ROI + OCR</span>';
+        runBtn.disabled = false;
+        ocrJson.hidden = true;
+        film.state("loaded");
+        film.plate(null);
+        setResults([
+          { label: "Preview loaded", value: "UI OK" },
+          { label: "YOLO on this host", value: "Skipped (F1)" },
+          { label: "Pipeline", value: autoRun ? "Running ROI + OCR…" : "Click Run ROI + OCR" },
+        ]);
+        if (autoRun) runOcr();
+      }
+
       function setFile(file) {
         if (!file || !file.type.startsWith("image/")) return;
+        clearActiveSamples();
         var url = URL.createObjectURL(file);
         var img = new Image();
         img.onload = function () {
-          canvas.width = img.width;
-          canvas.height = img.height;
-          ctx.drawImage(img, 0, 0);
-          sourceCanvas = document.createElement("canvas");
-          sourceCanvas.width = img.width;
-          sourceCanvas.height = img.height;
-          sourceCanvas.getContext("2d").drawImage(img, 0, 0);
           URL.revokeObjectURL(url);
-          ready = true;
-          wrap.classList.add("show");
-          meta.hidden = false;
-          meta.innerHTML =
-            '<span class="chip">' + file.name + "</span>" +
-            '<span class="chip">' + Math.round(file.size / 1024) + " KB</span>" +
-            '<span class="chip">Ready for ROI + OCR</span>';
-          runBtn.disabled = false;
-          ocrJson.hidden = true;
-          film.state("loaded");
-          film.plate(null);
-          setResults([
-            { label: "Preview loaded", value: "UI OK" },
-            { label: "YOLO on this host", value: "Skipped (F1)" },
-            { label: "Pipeline", value: "Click Run ROI + OCR" },
-          ]);
+          applyLoadedImage(img, file.name, file.size, false);
         };
         img.onerror = function () {
           URL.revokeObjectURL(url);
@@ -175,9 +222,47 @@
         img.src = url;
       }
 
+      function loadSample(btn) {
+        if (busy) return;
+        var src = btn.getAttribute("data-sample");
+        var name = btn.getAttribute("data-name") || src.split("/").pop();
+        clearActiveSamples();
+        btn.classList.add("is-active");
+        setResults([{ label: "Sample", value: "Loading " + name + "…" }]);
+        fetch(src)
+          .then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status);
+            return r.blob();
+          })
+          .then(function (blob) {
+            var url = URL.createObjectURL(blob);
+            var img = new Image();
+            img.onload = function () {
+              URL.revokeObjectURL(url);
+              applyLoadedImage(img, name, blob.size, true);
+            };
+            img.onerror = function () {
+              URL.revokeObjectURL(url);
+              ready = false;
+              runBtn.disabled = true;
+              setResults([{ label: "Sample failed", value: "Decode error" }]);
+              film.state("error");
+            };
+            img.src = url;
+          })
+          .catch(function (err) {
+            ready = false;
+            runBtn.disabled = true;
+            setResults([{ label: "Sample failed", value: String(err && err.message ? err.message : err) }]);
+            film.state("error");
+          });
+      }
+
       async function runOcr() {
-        if (!ready || !sourceCanvas) return;
+        if (!ready || !sourceCanvas || busy) return;
+        busy = true;
         runBtn.disabled = true;
+        sampleButtons.forEach(function (b) { b.disabled = true; });
         film.state("scanning");
         setResults([
           { label: "OCR status", value: "Detecting ROI…" },
@@ -189,7 +274,11 @@
             sourceCanvas: sourceCanvas,
             drawOn: ctx,
           });
-          var plate = out.plate_guess || out.full_text || "(no text)";
+          var rawPlate = out.plate_guess || out.full_text || "";
+          var formatted = (window.PlatesOcr && typeof window.PlatesOcr.formatVnPlate === "function" && rawPlate)
+            ? window.PlatesOcr.formatVnPlate(rawPlate)
+            : rawPlate;
+          var plate = formatted || "(no text)";
           var roi = out.roi || {};
           setResults([
             { label: "Plate text", value: plate },
@@ -200,8 +289,8 @@
           ]);
           ocrJson.hidden = false;
           ocrJson.textContent = JSON.stringify(out, null, 2);
-          film.state(out.plate_guess || out.full_text ? "locked" : "nomatch");
-          film.plate(out.plate_guess || out.full_text || "");
+          film.state(rawPlate ? "locked" : "nomatch");
+          film.plate(formatted || "");
         } catch (e) {
           setResults([
             { label: "OCR failed", value: String(e && e.message ? e.message : e) },
@@ -210,7 +299,9 @@
           ocrJson.textContent = JSON.stringify({ ok: false, error: String(e) }, null, 2);
           film.state("error");
         } finally {
+          busy = false;
           runBtn.disabled = !ready;
+          sampleButtons.forEach(function (b) { b.disabled = false; });
         }
       }
 
@@ -222,6 +313,12 @@
 
       runBtn.addEventListener("click", function () {
         runOcr();
+      });
+
+      sampleButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          loadSample(btn);
+        });
       });
 
       ["dragenter", "dragover"].forEach(function (ev) {

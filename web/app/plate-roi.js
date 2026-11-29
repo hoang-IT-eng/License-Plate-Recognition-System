@@ -58,8 +58,9 @@
     );
   }
 
-  function sobelMag(gray, w, h) {
+  function sobelXY(gray, w, h) {
     var mag = new Float32Array(w * h);
+    var gxArr = new Float32Array(w * h);
     for (var y = 1; y < h - 1; y++) {
       for (var x = 1; x < w - 1; x++) {
         var i = y * w + x;
@@ -77,13 +78,16 @@
           gray[i + w - 1] +
           2 * gray[i + w] +
           gray[i + w + 1];
-        mag[i] = Math.abs(gx) + Math.abs(gy);
+        var agx = Math.abs(gx);
+        var agy = Math.abs(gy);
+        gxArr[i] = agx;
+        mag[i] = agx + agy;
       }
     }
-    return mag;
+    return { mag: mag, gx: gxArr };
   }
 
-  function scoreWindow(gray, edges, iiGray, iiEdge, w, h, x0, y0, bw, bh) {
+  function scoreWindow(iiGray, iiEdge, iiGx, w, h, x0, y0, bw, bh) {
     var x1 = x0 + bw;
     var y1 = y0 + bh;
     if (x0 < 1 || y0 < 1 || x1 >= w - 1 || y1 >= h - 1) return null;
@@ -91,53 +95,79 @@
     if (area < 80) return null;
 
     var aspect = bw / bh;
-    // VN car plates ~3–5; moto two-line ~1.0–2.4
+    // VN car plates ~3–5; moto two-line ~1.1–2.4
     var aspectScore = 0;
-    if (aspect >= 1.0 && aspect <= 2.6) aspectScore = 1.0; // moto-ish
-    else if (aspect > 2.6 && aspect <= 5.5) aspectScore = 0.95; // car-ish
-    else if (aspect >= 0.75 && aspect < 1.0) aspectScore = 0.55;
+    if (aspect >= 1.1 && aspect <= 2.4) aspectScore = 1.0; // moto-ish
+    else if (aspect > 2.4 && aspect <= 5.2) aspectScore = 1.05; // car-ish
+    else if (aspect >= 0.85 && aspect < 1.1) aspectScore = 0.5;
     else return null;
 
     var mean = rectSum(iiGray, w, x0, y0, x1, y1) / area;
-    var edgeMean = rectSum(iiEdge, w, x0, y0, x1, y1) / area;
+    if (mean < 95) return null;
 
-    // Border edge ring vs interior — plates have strong rectangular borders/glyphs
-    var pad = Math.max(1, Math.floor(Math.min(bw, bh) * 0.12));
-    var ix0 = x0 + pad;
-    var iy0 = y0 + pad;
-    var ix1 = x1 - pad;
-    var iy1 = y1 - pad;
-    var borderArea = area - Math.max(1, (ix1 - ix0) * (iy1 - iy0));
-    var borderEdge =
-      (rectSum(iiEdge, w, x0, y0, x1, y1) -
-        (ix1 > ix0 && iy1 > iy0 ? rectSum(iiEdge, w, ix0, iy0, ix1, iy1) : 0)) /
-      borderArea;
-    var interiorEdge =
+    var edgeMean = rectSum(iiEdge, w, x0, y0, x1, y1) / area;
+    var gxMean = rectSum(iiGx, w, x0, y0, x1, y1) / area;
+
+    // Interior glyph stroke density (vertical strokes from alphanumeric characters)
+    var padX = Math.max(1, Math.floor(bw * 0.1));
+    var padY = Math.max(1, Math.floor(bh * 0.14));
+    var ix0 = x0 + padX;
+    var iy0 = y0 + padY;
+    var ix1 = x1 - padX;
+    var iy1 = y1 - padY;
+    var intArea = ix1 > ix0 && iy1 > iy0 ? (ix1 - ix0) * (iy1 - iy0) : area;
+    var intGx =
       ix1 > ix0 && iy1 > iy0
-        ? rectSum(iiEdge, w, ix0, iy0, ix1, iy1) / ((ix1 - ix0) * (iy1 - iy0))
+        ? rectSum(iiGx, w, ix0, iy0, ix1, iy1) / intArea
+        : gxMean;
+    var intEdge =
+      ix1 > ix0 && iy1 > iy0
+        ? rectSum(iiEdge, w, ix0, iy0, ix1, iy1) / intArea
         : edgeMean;
+    if (intGx < 18) return null;
+
+    // Surrounding ring brightness — plates sit on darker bumpers/fenders
+    var rx0 = Math.max(0, x0 - Math.max(4, Math.round(bw * 0.25)));
+    var ry0 = Math.max(0, y0 - Math.max(4, Math.round(bh * 0.45)));
+    var rx1 = Math.min(w, x1 + Math.max(4, Math.round(bw * 0.25)));
+    var ry1 = Math.min(h, y1 + Math.max(4, Math.round(bh * 0.45)));
+    var ringArea = Math.max(1, (rx1 - rx0) * (ry1 - ry0) - area);
+    var ringMean =
+      (rectSum(iiGray, w, rx0, ry0, rx1, ry1) - rectSum(iiGray, w, x0, y0, x1, y1)) /
+      ringArea;
+    var popDiff = mean - ringMean;
+    var surroundScore = clamp(popDiff / 55, -0.4, 1.4);
 
     // Bright plate preference (white / light yellow)
-    var bright = mean > 140 ? 1 : mean > 110 ? 0.7 : mean > 80 ? 0.35 : 0.1;
+    var bright = clamp((mean - 95) / 100, 0, 1.1);
 
-    // Contrast: std proxy via edge energy
-    var contrast = clamp(edgeMean / 80, 0, 1.5);
+    // Vertical-stroke character texture (high |gx|, strong ratio of |gx| to total edge)
+    var strokeScore = clamp(intGx / 75, 0, 1.4);
+    var gxRatio = intEdge > 1 ? intGx / intEdge : 0.5;
+    var strokeRatioScore = gxRatio > 0.48 ? 0.6 : gxRatio > 0.38 ? 0.3 : 0;
 
-    // Size preference: not tiny, not almost whole frame unless clearly plate-like
+    // Size preference: car 1-line plates can be ~0.8-2% of frame; moto plates ~2-25%
     var frac = area / (w * h);
+    if (frac < 0.0075) return null;
     var sizeScore =
-      frac > 0.55 ? 0.35 : frac > 0.02 && frac < 0.45 ? 1 : frac >= 0.45 ? 0.6 : 0.2;
+      frac > 0.55 ? 0.25 : frac >= 0.0085 && frac <= 0.35 ? 1.05 : 0.6;
 
-    var borderBonus = borderEdge > interiorEdge * 0.85 ? 1 : 0.55;
-    var glyphBonus = interiorEdge > 12 ? 1 : interiorEdge > 6 ? 0.7 : 0.3;
+    // Spatial prior: plates in gate/vehicle frames rarely sit at extreme top or bottom edges
+    var cx = (x0 + bw * 0.5) / w;
+    var cy = (y0 + bh * 0.5) / h;
+    var spatial = 1.0;
+    if (cy < 0.22 || cy > 0.88) spatial -= 1.6;
+    else if (cy < 0.32) spatial -= 0.5;
+    if (cx < 0.14 || cx > 0.86) spatial -= 0.7;
 
     var score =
-      aspectScore * 1.2 +
-      bright * 0.9 +
-      contrast * 0.8 +
+      aspectScore * 0.9 +
+      bright * 0.8 +
+      surroundScore * 1.4 +
+      strokeScore * 1.25 +
+      strokeRatioScore +
       sizeScore * 0.7 +
-      borderBonus * 0.6 +
-      glyphBonus * 0.7;
+      spatial * 0.9;
 
     return {
       x: x0,
@@ -150,61 +180,31 @@
     };
   }
 
-  function nms(cands, iouThresh) {
-    cands.sort(function (a, b) {
-      return b.score - a.score;
-    });
-    var kept = [];
-    for (var i = 0; i < cands.length; i++) {
-      var a = cands[i];
-      var ok = true;
-      for (var j = 0; j < kept.length; j++) {
-        var b = kept[j];
-        var x0 = Math.max(a.x, b.x);
-        var y0 = Math.max(a.y, b.y);
-        var x1 = Math.min(a.x + a.w, b.x + b.w);
-        var y1 = Math.min(a.y + a.h, b.y + b.h);
-        var inter = Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
-        var uni = a.w * a.h + b.w * b.h - inter;
-        if (uni > 0 && inter / uni > iouThresh) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) kept.push(a);
-    }
-    return kept;
-  }
-
-  function detectByWindows(gray, edges, w, h) {
-    var iiGray = integral(gray, w, h);
-    var iiEdge = integral(edges, w, h);
-    var cands = [];
-    var aspects = [1.2, 1.5, 1.8, 2.2, 3.0, 3.8, 4.5];
-    var heights = [];
-    for (var hh = Math.max(14, Math.floor(h * 0.04)); hh <= Math.floor(h * 0.55); hh += Math.max(2, Math.floor(h * 0.02))) {
-      heights.push(hh);
-    }
-    var step = Math.max(2, Math.floor(Math.min(w, h) * 0.03));
+  function detectByWindows(iiGray, iiEdge, iiGx, w, h) {
+    var best = null;
+    var aspects = [1.3, 1.6, 2.0, 3.2, 3.8, 4.4];
+    var step = Math.max(3, Math.floor(Math.min(w, h) * 0.025));
     for (var ai = 0; ai < aspects.length; ai++) {
       var aspect = aspects[ai];
-      for (var hi = 0; hi < heights.length; hi++) {
-        var bh = heights[hi];
+      var minH = aspect >= 2.8 ? Math.max(14, Math.floor(h * 0.045)) : Math.max(24, Math.floor(h * 0.09));
+      var maxH = aspect >= 2.8 ? Math.floor(h * 0.22) : Math.floor(h * 0.45);
+      var hStep = Math.max(3, Math.floor(h * 0.022));
+      for (var bh = minH; bh <= maxH; bh += hStep) {
         var bw = Math.round(bh * aspect);
         if (bw >= w - 4) continue;
         for (var y = 2; y + bh < h - 2; y += step) {
           for (var x = 2; x + bw < w - 2; x += step) {
-            var s = scoreWindow(gray, edges, iiGray, iiEdge, w, h, x, y, bw, bh);
-            if (s && s.score > 3.2) cands.push(s);
+            var s = scoreWindow(iiGray, iiEdge, iiGx, w, h, x, y, bw, bh);
+            if (s && (!best || s.score > best.score)) best = s;
           }
         }
       }
     }
-    return nms(cands, 0.35);
+    return best;
   }
 
-  function detectBrightBlob(gray, edges, w, h) {
-    // Threshold bright pixels, find largest bright connected-ish bbox via row/col projection
+  function detectBrightBlob(gray, edges, iiGray, iiEdge, iiGx, w, h) {
+    // Threshold bright pixels, find bright connected components and score with plate criteria
     var sorted = Array.prototype.slice.call(gray).sort(function (a, b) {
       return a - b;
     });
@@ -214,7 +214,7 @@
     for (var i = 0; i < gray.length; i++) {
       mask[i] = gray[i] >= thr && edges[i] > 8 ? 1 : gray[i] >= thr + 25 ? 1 : 0;
     }
-    // Morphological close (dilate then erode) lightly via neighbor vote
+    // Morphological close lightly via neighbor vote
     var closed = new Uint8Array(w * h);
     for (var y = 1; y < h - 1; y++) {
       for (var x = 1; x < w - 1; x++) {
@@ -229,7 +229,7 @@
       }
     }
 
-    // Connected components (4-conn) — keep largest components with plate-like aspect
+    // Connected components (4-conn) — score components with plate-like aspect + character strokes
     var seen = new Uint8Array(w * h);
     var best = null;
     var stack = new Int32Array(w * h);
@@ -267,17 +267,22 @@
         var aspect = bw / bh;
         var frac = (bw * bh) / (w * h);
         if (count < 60) continue;
-        if (aspect < 0.8 || aspect > 5.8) continue;
-        if (frac < 0.01 || frac > 0.7) continue;
+        if (aspect < 0.85 || aspect > 5.5) continue;
+        if (frac < 0.01 || frac > 0.65) continue;
         var fill = count / (bw * bh);
-        if (fill < 0.25) continue;
-        var score =
-          fill * 1.4 +
-          (aspect >= 1 && aspect <= 5 ? 1.2 : 0.4) +
-          (frac > 0.03 && frac < 0.4 ? 1 : 0.4) +
-          Math.min(1.5, count / 800);
+        if (fill < 0.28) continue;
+        var ws = scoreWindow(iiGray, iiEdge, iiGx, w, h, minX, minY, bw, bh);
+        if (!ws) continue;
+        var score = ws.score + fill * 0.45;
         if (!best || score > best.score) {
-          best = { x: minX, y: minY, w: bw, h: bh, score: score + 0.5, method: "bright_blob" };
+          best = {
+            x: minX,
+            y: minY,
+            w: bw,
+            h: bh,
+            score: score,
+            method: "bright_blob",
+          };
         }
       }
     }
@@ -315,7 +320,7 @@
     if (!best) return true;
     var frac = (best.w * best.h) / (w * h);
     // If best ROI is weak or covers most of frame, treat as already-cropped plate
-    return best.score < 3.6 || frac > 0.72;
+    return best.score < 3.4 || frac > 0.72;
   }
 
   /**
@@ -332,15 +337,28 @@
     var ds = downsample(srcCanvas, 420);
     var img = ds.ctx.getImageData(0, 0, ds.w, ds.h);
     var gray = toGray(img.data, ds.w, ds.h);
-    var edges = sobelMag(gray, ds.w, ds.h);
+    var grad = sobelXY(gray, ds.w, ds.h);
+    var edges = grad.mag;
+    var iiGray = integral(gray, ds.w, ds.h);
+    var iiEdge = integral(edges, ds.w, ds.h);
+    var iiGx = integral(grad.gx, ds.w, ds.h);
 
-    var blob = detectBrightBlob(gray, edges, ds.w, ds.h);
-    var windows = detectByWindows(gray, edges, ds.w, ds.h);
-    var winBest = windows[0] || null;
+    var blob = detectBrightBlob(gray, edges, iiGray, iiEdge, iiGx, ds.w, ds.h);
+    var winBest = detectByWindows(iiGray, iiEdge, iiGx, ds.w, ds.h);
 
     var best = null;
     if (blob && winBest) {
-      best = blob.score >= winBest.score - 0.3 ? blob : Object.assign({ method: "edge_window" }, winBest);
+      var ix0 = Math.max(blob.x, winBest.x);
+      var iy0 = Math.max(blob.y, winBest.y);
+      var ix1 = Math.min(blob.x + blob.w, winBest.x + winBest.w);
+      var iy1 = Math.min(blob.y + blob.h, winBest.y + winBest.h);
+      var inter = Math.max(0, ix1 - ix0) * Math.max(0, iy1 - iy0);
+      var winArea = Math.max(1, winBest.w * winBest.h);
+      var winInsideBlob = inter / winArea > 0.7 && blob.score >= 4.2;
+      best =
+        winInsideBlob || blob.score >= winBest.score - 0.15
+          ? blob
+          : Object.assign({ method: "edge_window" }, winBest);
     } else if (blob) {
       best = blob;
     } else if (winBest) {

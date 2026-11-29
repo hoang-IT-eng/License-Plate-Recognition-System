@@ -60,22 +60,32 @@
     loadScript(TESSERACT_SRC).catch(function () { tessPrefetched = false; });
   }
 
+  var workerPromise = null;
   function ensureWorker() {
     if (worker) return Promise.resolve(worker);
-    if (!global.Tesseract) {
-      return loadScript(TESSERACT_SRC).then(ensureWorker);
-    }
-    setStatus(t("demo_status_loading"), "busy");
-    return global.Tesseract.createWorker("eng").then(function (w) {
-      worker = w;
-      return worker.setParameters({
-        tessedit_char_whitelist: WHITELIST,
-        tessedit_pageseg_mode: "6"
+    if (workerPromise) return workerPromise;
+    var readyScript = global.Tesseract ? Promise.resolve() : loadScript(TESSERACT_SRC);
+    workerPromise = readyScript
+      .then(function () {
+        setStatus(t("demo_status_loading"), "busy");
+        return global.Tesseract.createWorker("eng");
+      })
+      .then(function (w) {
+        worker = w;
+        return worker.setParameters({
+          tessedit_char_whitelist: WHITELIST,
+          tessedit_pageseg_mode: "6"
+        });
+      })
+      .then(function () {
+        engineState = "ready";
+        return worker;
+      })
+      .catch(function (err) {
+        workerPromise = null;
+        throw err;
       });
-    }).then(function () {
-      engineState = "ready";
-      return worker;
-    });
+    return workerPromise;
   }
 
   function imageToCanvas(source) {
@@ -152,20 +162,26 @@
         pctx.drawImage(sourceCanvas, 0, 0);
         global.PlatesRoi.drawRoiOverlay(pctx, roi, "ROI · " + (roi.method || "auto"));
 
-        return Promise.all(variants.map(function (crop) { return w.recognize(crop); }))
-          .then(function (results) {
-            var best = null, bestScore = -1;
-            results.forEach(function (r) {
-              var raw = (r.data.text || "").replace(/[^A-Z0-9]/gi, "").toUpperCase();
-              var sc = scoreGuess(raw);
-              if (sc > bestScore) { bestScore = sc; best = raw; }
-            });
-            return { raw: best || "", roi: roi };
+        var results = [];
+        return variants.reduce(function (chain, crop) {
+          return chain.then(function () {
+            return w.recognize(crop).then(function (r) { results.push(r); });
           });
+        }, Promise.resolve()).then(function () {
+          var best = null, bestScore = -1;
+          results.forEach(function (r) {
+            var raw = (r && r.data && r.data.text ? r.data.text : "").replace(/[^A-Z0-9]/gi, "").toUpperCase();
+            var sc = scoreGuess(raw);
+            if (sc > bestScore) { bestScore = sc; best = raw; }
+          });
+          return { raw: best || "", roi: roi };
+        });
       })
       .then(function (out) {
         var ms = Math.round(performance.now() - t0);
-        var formatted = global.PlatesOcr.formatVnPlate(out.raw || "");
+        var formatted = (global.PlatesOcr && typeof global.PlatesOcr.formatVnPlate === "function")
+          ? global.PlatesOcr.formatVnPlate(out.raw || "")
+          : (out.raw || "");
         els.plate.textContent = formatted || out.raw || "—";
         els.raw.textContent = out.raw || "—";
         els.roi.textContent = out.roi.method || "auto";
@@ -178,7 +194,8 @@
           setStatus(t("demo_status_done"), "");
         }
       })
-      .catch(function () {
+      .catch(function (err) {
+        if (global.console && console.error) console.error("[Plates demo]", err);
         els.error.hidden = false;
         els.error.textContent = t("demo_err_engine");
         setStatus(t("demo_status_error"), "error");

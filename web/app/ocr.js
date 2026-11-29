@@ -216,8 +216,27 @@
     });
   }
 
+  function formatVnPlate(text) {
+    var clean = cleanToken(text);
+    if (!clean) return "";
+    // 9-char 2-line motorbike (5-digit serial): 29B168245 -> 29B1-682.45
+    var m = clean.match(/^(\d{2}[A-Z][A-Z0-9])(\d{3})(\d{2})$/);
+    if (m) return m[1] + "-" + m[2] + "." + m[3];
+    // 8-char 1-line car/van (5-digit serial): 51G88899 -> 51G-888.99
+    m = clean.match(/^(\d{2}[A-Z])(\d{3})(\d{2})$/);
+    if (m) return m[1] + "-" + m[2] + "." + m[3];
+    // 8-char 2-letter series (4-digit serial): 29MD1234 -> 29MD-1234
+    m = clean.match(/^(\d{2}[A-Z]{2})(\d{4})$/);
+    if (m) return m[1] + "-" + m[2];
+    // 7-char 1-line car (4-digit serial): 51G8889 -> 51G-8889
+    m = clean.match(/^(\d{2}[A-Z])(\d{4})$/);
+    if (m) return m[1] + "-" + m[2];
+    return clean;
+  }
+
   global.PlatesOcr = {
     recognizePlate: recognizePlate,
     normalizePlate: normalizePlate,
+    formatVnPlate: formatVnPlate,
   };
 })(typeof window !== "undefined" ? window : globalThis);

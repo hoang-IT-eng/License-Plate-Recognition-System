@@ -105,26 +105,126 @@
       });
   }
 
+  var TO_DIGIT = { O: "0", D: "0", Q: "0", I: "1", L: "1", Z: "2", S: "5", G: "6", B: "8" };
+  // VN series letter excludes I, J, O, Q, W (never issued on VN plates)
+  var TO_LETTER = { "0": "D", "2": "Z", "4": "A", "5": "S", "6": "G", "8": "B" };
+  var VN_SERIES = /^[ABCDEFGHKLMNPRSTUVXYZ]$/;
+
+  function mapChars(str, table) {
+    var out = "";
+    var edits = 0;
+    for (var i = 0; i < str.length; i++) {
+      var ch = str.charAt(i);
+      var mapped = table[ch] || ch;
+      if (mapped !== ch) edits++;
+      out += mapped;
+    }
+    return { text: out, edits: edits };
+  }
+
+  function tryFixVnLength(s) {
+    if (s.length === 9) {
+      // 2-line motorbike 5-digit: DD L [A-Z0-9] DDDDD
+      var p9 = mapChars(s.slice(0, 2), TO_DIGIT);
+      var l9 = mapChars(s.slice(2, 3), TO_LETTER);
+      var s9 = s.slice(3, 4);
+      var d9 = mapChars(s.slice(4, 9), TO_DIGIT);
+      var cand9 = p9.text + l9.text + s9 + d9.text;
+      if (/^\d{2}/.test(cand9) && VN_SERIES.test(l9.text) && /^[A-Z0-9]$/.test(s9) && /\d{5}$/.test(cand9)) {
+        return { text: cand9, edits: p9.edits + l9.edits + d9.edits };
+      }
+    }
+    if (s.length === 8) {
+      // 1-line car/van 5-digit: DD L DDDDD
+      var p8 = mapChars(s.slice(0, 2), TO_DIGIT);
+      var l8 = mapChars(s.slice(2, 3), TO_LETTER);
+      var d8 = mapChars(s.slice(3, 8), TO_DIGIT);
+      var cand8 = p8.text + l8.text + d8.text;
+      if (/^\d{2}/.test(cand8) && VN_SERIES.test(l8.text) && /\d{5}$/.test(cand8)) {
+        return { text: cand8, edits: p8.edits + l8.edits + d8.edits };
+      }
+      // 2-letter series 4-digit: DD LL DDDD
+      var l8b = mapChars(s.slice(2, 4), TO_LETTER);
+      var d8b = mapChars(s.slice(4, 8), TO_DIGIT);
+      var cand8b = p8.text + l8b.text + d8b.text;
+      if (/^\d{2}[A-Z]{2}\d{4}$/.test(cand8b) && VN_SERIES.test(l8b.text.charAt(0))) {
+        return { text: cand8b, edits: p8.edits + l8b.edits + d8b.edits };
+      }
+    }
+    if (s.length === 7) {
+      // 1-line car 4-digit: DD L DDDD
+      var p7 = mapChars(s.slice(0, 2), TO_DIGIT);
+      var l7 = mapChars(s.slice(2, 3), TO_LETTER);
+      var d7 = mapChars(s.slice(3, 7), TO_DIGIT);
+      var cand7 = p7.text + l7.text + d7.text;
+      if (/^\d{2}/.test(cand7) && VN_SERIES.test(l7.text) && /\d{4}$/.test(cand7)) {
+        return { text: cand7, edits: p7.edits + l7.edits + d7.edits };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Position-aware VN plate cleanup: fixes common OCR confusions (e.g. 6->G in
+   * series position, O->0 in digits) and strips stray leading/trailing border
+   * bars ('1'/'I'/'L') when the remaining substring is a valid VN plate.
+   */
+  function correctVnPlate(raw) {
+    var clean = cleanToken(raw);
+    if (!clean) return "";
+    var candidates = [];
+    function consider(sub, trimPenalty) {
+      var res = tryFixVnLength(sub);
+      if (res) candidates.push({ text: res.text, cost: res.edits * 2 + trimPenalty });
+    }
+    consider(clean, 0);
+    if (clean.length >= 8 && clean.length <= 10 && /^[1IL]/.test(clean)) {
+      consider(clean.slice(1), 1);
+    }
+    if (clean.length >= 8 && clean.length <= 10 && /[1IL]$/.test(clean)) {
+      consider(clean.slice(0, -1), 1);
+    }
+    if (clean.length >= 9 && clean.length <= 11 && /^[1IL].*[1IL]$/.test(clean)) {
+      consider(clean.slice(1, -1), 1.5);
+    }
+    if (!candidates.length) return clean;
+    candidates.sort(function (a, b) {
+      return a.cost - b.cost || b.text.length - a.text.length;
+    });
+    return candidates[0].text;
+  }
+
+  function vnPlateScore(guess) {
+    if (!guess) return -10;
+    var score = 0;
+    if (/^\d{2}[A-Z][A-Z0-9]\d{5}$/.test(guess)) score += 16; // 9-char moto
+    else if (/^\d{2}[A-Z]\d{5}$/.test(guess)) score += 15; // 8-char car
+    else if (/^\d{2}[A-Z]{1,2}\d{4}$/.test(guess)) score += 13; // 7-8 char 4-digit
+    else {
+      if (/\d{2}[A-Z]/.test(guess)) score += 5;
+      if (/\d{4,}/.test(guess)) score += 3;
+      if (/\d/.test(guess)) score += 1;
+      if (guess.length >= 7 && guess.length <= 9) score += 2;
+    }
+    if (NOISE.test(guess)) score -= 8;
+    return score;
+  }
+
   function pickBestOcr(results) {
     var best = results[0];
-    var bestScore = -1;
+    var bestScore = -999;
     for (var i = 0; i < results.length; i++) {
       var r = results[i];
-      var guess = plateGuess(r.words, r.fullText);
-      var score = 0;
-      if (/\d{2}[A-Z]/.test(guess)) score += 5;
-      if (/\d{4,}/.test(guess)) score += 4;
-      if (/\d/.test(guess)) score += 2;
-      if (guess.length >= 6 && guess.length <= 12) score += 2;
-      if (NOISE.test(guess)) score -= 5;
-      score += Math.min(3, r.words.length);
+      var rawGuess = plateGuess(r.words, r.fullText);
+      var guess = correctVnPlate(rawGuess);
+      var score = vnPlateScore(guess) + Math.min(3, r.words.length) * 0.5;
       if (score > bestScore) {
         bestScore = score;
         best = r;
         best.guess = guess;
       }
     }
-    best.guess = best.guess || plateGuess(best.words, best.fullText);
+    best.guess = best.guess || correctVnPlate(plateGuess(best.words, best.fullText));
     return best;
   }
 
@@ -155,7 +255,7 @@
         roiApi.drawRoiOverlay(opts.drawOn, roi, "ROI");
       }
 
-      // OCR each crop variant (PSM 6); keep digit-heavy plate guess
+      // OCR each crop variant (PSM 6); keep best VN-plate match
       return Promise.all(
         variants.map(function (crop) {
           return tesseractOnCanvas(crop, "6");
@@ -188,13 +288,14 @@
           },
         ];
 
-        if (opts.drawOn && guess) {
-          var ctx = opts.drawOn;
-          ctx.save();
-          ctx.fillStyle = "#22d3ee";
-          ctx.font = Math.max(16, Math.round(fullCanvas.width / 28)) + "px sans-serif";
-          ctx.fillText(guess, roi.x, Math.max(20, roi.y - 8));
-          ctx.restore();
+        if (opts.drawOn) {
+          try {
+            opts.drawOn.drawImage(fullCanvas, 0, 0);
+          } catch (e) {
+            /* ignore */
+          }
+          var badge = guess ? formatVnPlate(guess) : "ROI";
+          roiApi.drawRoiOverlay(opts.drawOn, roi, badge);
         }
 
         return {
@@ -237,6 +338,7 @@
   global.PlatesOcr = {
     recognizePlate: recognizePlate,
     normalizePlate: normalizePlate,
+    correctVnPlate: correctVnPlate,
     formatVnPlate: formatVnPlate,
   };
 })(typeof window !== "undefined" ? window : globalThis);

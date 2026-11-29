@@ -393,18 +393,17 @@
     };
   }
 
-  function sliceRoi(srcCanvas, roi, topSkipFrac, padFrac) {
+  function sliceRoi(srcCanvas, roi, padXFrac, padYFrac) {
     var sx = roi.x;
     var sy = roi.y;
     var sw = roi.w;
     var sh = roi.h;
-    var padY = Math.floor(sh * padFrac);
-    var padX = Math.floor(sw * padFrac);
-    var topSkip = Math.floor(sh * topSkipFrac);
+    var padX = Math.floor(sw * padXFrac);
+    var padY = Math.floor(sh * padYFrac);
     var cx = sx + padX;
-    var cy = sy + Math.max(padY, topSkip);
+    var cy = sy + padY;
     var cw = Math.max(1, sw - 2 * padX);
-    var ch = Math.max(1, sh - (cy - sy) - padY);
+    var ch = Math.max(1, sh - 2 * padY);
     var tmp = document.createElement("canvas");
     tmp.width = cw;
     tmp.height = ch;
@@ -423,7 +422,19 @@
     return out;
   }
 
-  function toGrayCanvas(src) {
+  function padWhite(src, padPx) {
+    var p = padPx || 20;
+    var out = document.createElement("canvas");
+    out.width = src.width + p * 2;
+    out.height = src.height + p * 2;
+    var octx = out.getContext("2d");
+    octx.fillStyle = "#ffffff";
+    octx.fillRect(0, 0, out.width, out.height);
+    octx.drawImage(src, p, p);
+    return out;
+  }
+
+  function toGrayContrastCanvas(src) {
     var c = document.createElement("canvas");
     c.width = src.width;
     c.height = src.height;
@@ -431,34 +442,91 @@
     ctx.drawImage(src, 0, 0);
     var id = ctx.getImageData(0, 0, c.width, c.height);
     var d = id.data;
-    for (var p = 0; p < d.length; p += 4) {
+    var hist = new Uint32Array(256);
+    var n = c.width * c.height;
+    var grays = new Uint8Array(n);
+    for (var p = 0, q = 0; p < d.length; p += 4, q++) {
       var g = (0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]) | 0;
-      d[p] = d[p + 1] = d[p + 2] = g;
+      grays[q] = g;
+      hist[g]++;
+    }
+    // 2nd–98th percentile contrast stretch
+    var loCut = Math.floor(n * 0.02);
+    var hiCut = Math.floor(n * 0.98);
+    var acc = 0, lo = 0, hi = 255;
+    for (var i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc >= loCut) { lo = i; break; }
+    }
+    acc = 0;
+    for (var j = 0; j < 256; j++) {
+      acc += hist[j];
+      if (acc >= hiCut) { hi = j; break; }
+    }
+    var span = Math.max(1, hi - lo);
+    for (var p2 = 0, q2 = 0; p2 < d.length; p2 += 4, q2++) {
+      var v = clamp(Math.round(((grays[q2] - lo) * 255) / span), 0, 255);
+      d[p2] = d[p2 + 1] = d[p2 + 2] = v;
+    }
+    ctx.putImageData(id, 0, 0);
+    return c;
+  }
+
+  function toOtsuCanvas(src) {
+    var c = toGrayContrastCanvas(src);
+    var ctx = c.getContext("2d", { willReadFrequently: true });
+    var id = ctx.getImageData(0, 0, c.width, c.height);
+    var d = id.data;
+    var hist = new Uint32Array(256);
+    var total = c.width * c.height;
+    for (var p = 0; p < d.length; p += 4) hist[d[p]]++;
+    var sum = 0;
+    for (var i = 0; i < 256; i++) sum += i * hist[i];
+    var sumB = 0, wB = 0, maxVar = -1, thr = 128;
+    for (var t = 0; t < 256; t++) {
+      wB += hist[t];
+      if (!wB) continue;
+      var wF = total - wB;
+      if (!wF) break;
+      sumB += t * hist[t];
+      var mB = sumB / wB;
+      var mF = (sum - sumB) / wF;
+      var between = wB * wF * (mB - mF) * (mB - mF);
+      if (between > maxVar) {
+        maxVar = between;
+        thr = t;
+      }
+    }
+    for (var p2 = 0; p2 < d.length; p2 += 4) {
+      var v = d[p2] >= thr ? 255 : 0;
+      d[p2] = d[p2 + 1] = d[p2 + 2] = v;
     }
     ctx.putImageData(id, 0, 0);
     return c;
   }
 
   /**
-   * Build OCR-ready crop variants. Aggressive hist-eq can destroy synthetic/clean plates;
-   * prefer raw + light upscale, with optional header skip for VN moto plates.
+   * Build OCR-ready crop variants: trim dark plate borders, add a white quiet-zone
+   * margin (prevents Tesseract from reading frame edges as '1' and improves 2-line
+   * motorbike plate segmentation), and provide gray-contrast + Otsu binary crops.
    * @returns {HTMLCanvasElement[]}
    */
   function preprocessPlateCropVariants(srcCanvas, roi) {
-    var raw = sliceRoi(srcCanvas, roi, 0, 0.02);
-    var noHeader = sliceRoi(srcCanvas, roi, 0.18, 0.03);
-    var variants = [
-      upscaleCanvas(raw, 2, false),
-      upscaleCanvas(noHeader, 2.5, false),
-      upscaleCanvas(toGrayCanvas(noHeader), 3, false),
-      upscaleCanvas(raw, 2, true),
+    var trimStd = sliceRoi(srcCanvas, roi, 0.075, 0.085);
+    var trimTight = sliceRoi(srcCanvas, roi, 0.095, 0.105);
+    var trimLight = sliceRoi(srcCanvas, roi, 0.045, 0.055);
+    var scale = roi.w < 260 ? 3 : 2.2;
+    return [
+      padWhite(upscaleCanvas(toGrayContrastCanvas(trimStd), scale, true), 24),
+      padWhite(toOtsuCanvas(upscaleCanvas(trimStd, scale, true)), 24),
+      padWhite(upscaleCanvas(toGrayContrastCanvas(trimTight), scale, true), 24),
+      padWhite(upscaleCanvas(toGrayContrastCanvas(trimLight), scale, true), 24),
     ];
-    return variants;
   }
 
   /** @returns {HTMLCanvasElement} primary crop (compat) */
   function preprocessPlateCrop(srcCanvas, roi) {
-    return preprocessPlateCropVariants(srcCanvas, roi)[1];
+    return preprocessPlateCropVariants(srcCanvas, roi)[0];
   }
 
   function drawRoiOverlay(ctx, roi, label) {

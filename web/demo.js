@@ -130,6 +130,10 @@
   }
 
   function scoreGuess(text) {
+    if (!text) return -10;
+    if (/^\d{2}[A-Z][A-Z0-9]\d{5}$/.test(text)) return 16;
+    if (/^\d{2}[A-Z]\d{5}$/.test(text)) return 15;
+    if (/^\d{2}[A-Z]{1,2}\d{4}$/.test(text)) return 13;
     var s = 0;
     if (/^\d{2}[A-Z]/.test(text)) s += 6;
     if (/\d{4,}/.test(text)) s += 4;
@@ -168,11 +172,15 @@
             return w.recognize(crop).then(function (r) { results.push(r); });
           });
         }, Promise.resolve()).then(function () {
-          var best = null, bestScore = -1;
+          var best = null, bestScore = -999;
+          var fix = global.PlatesOcr && typeof global.PlatesOcr.correctVnPlate === "function"
+            ? global.PlatesOcr.correctVnPlate
+            : function (x) { return x; };
           results.forEach(function (r) {
             var raw = (r && r.data && r.data.text ? r.data.text : "").replace(/[^A-Z0-9]/gi, "").toUpperCase();
-            var sc = scoreGuess(raw);
-            if (sc > bestScore) { bestScore = sc; best = raw; }
+            var fixed = fix(raw);
+            var sc = scoreGuess(fixed);
+            if (sc > bestScore) { bestScore = sc; best = fixed; }
           });
           return { raw: best || "", roi: roi };
         });
